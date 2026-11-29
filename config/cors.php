@@ -7,14 +7,17 @@ return [
     'allowed_methods' => ['*'],
 
     'allowed_origins' => [
-        env('FRONTEND_URL', '*'),
+        env('FRONTEND_URL', 'https://www.lifedrop.social'),
+        'https://lifedrop.social',
+        'https://www.lifedrop.social',
+        'https://lifedrop-frontend-clean.vercel.app',
         'http://localhost:3000',
         'http://localhost:5173',
-        'https://*.vercel.app',
     ],
 
     'allowed_origins_patterns' => [
         '#^https://.*\.vercel\.app$#',
+        '#^https://(.*\.)?lifedrop\.social$#',
     ],
 
     'allowed_headers' => ['*'],
