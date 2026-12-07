@@ -12,17 +12,50 @@ class AuthController extends Controller
 {
     public function signup(SignupRequest $request)
     {
+        $validated = $request->validated();
+        $isDonor = $validated['role'] === 'donor';
+
+        $city = $validated['city'] ?? User::extractCityFromAddress($validated['address'] ?? null);
+        $address = $validated['address'] ?? $city;
+        $district = $validated['district'] ?? User::inferDistrict($city, $address);
+
+        $publicConsent = $isDonor
+            ? ($request->has('public_consent')
+                ? $request->boolean('public_consent')
+                : ($request->has('is_available') ? $request->boolean('is_available') : true))
+            : false;
+
+        $isAvailable = ($isDonor && $publicConsent)
+            ? ($request->has('is_available') ? $request->boolean('is_available') : true)
+            : false;
+
         $user = User::create([
-            ...$request->validated(),
+            'name' => trim($validated['name']),
+            'email' => $validated['email'],
             'password' => Hash::make($request->string('password')),
-            'availability' => $request->input('role') === 'donor',
+            'phone' => $validated['phone'] ?? null,
+            'role' => $validated['role'],
+            'blood_group' => $validated['blood_group'] ?? null,
+            'latitude' => $validated['latitude'] ?? null,
+            'longitude' => $validated['longitude'] ?? null,
+            'address' => $address,
+            'city' => $city,
+            'district' => $district,
+            'availability' => $isAvailable,
+            'is_available' => $isAvailable,
+            'is_verified' => true,
+            'needs_review' => false,
+            'public_consent' => $publicConsent,
+            'status' => 'active',
         ]);
 
+        $user->refresh();
         $token = $user->createToken('lifedrop')->plainTextToken;
 
         return response()->json([
             'user' => $user,
             'token' => $token,
+            'searchable_now' => $user->isPubliclySearchableNow(),
         ], 201);
     }
 
@@ -69,7 +102,7 @@ class AuthController extends Controller
             return response()->json(['message' => 'Invalid email or password.'], 401);
         }
 
-        if ($user->status === 'blocked') {
+        if ($user->status === 'blocked' || $user->status === 'deactivated') {
             return response()->json(['message' => 'This account has been blocked by administrator.'], 403);
         }
 

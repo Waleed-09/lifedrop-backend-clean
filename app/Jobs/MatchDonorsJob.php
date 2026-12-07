@@ -35,15 +35,16 @@ class MatchDonorsJob implements ShouldQueue
         $lng = $this->bloodRequest->longitude;
 
         $donors = User::query()
-            ->donors()
-            ->available()
+            ->publiclySearchable()
             ->eligible()
+            ->whereNotNull('latitude')
+            ->whereNotNull('longitude')
             ->whereIn('blood_group', $compatibleGroups)
             ->selectRaw("*, {$haversine} AS distance_km", [$lat, $lng, $lat])
             ->orderBy('distance_km')
             ->limit(50)
             ->get()
-            ->filter(fn ($donor) => $donor->distance_km <= $radiusKm)
+            ->filter(fn ($donor) => $donor->distance_km !== null && (float) $donor->distance_km <= $radiusKm)
             ->values();
 
         foreach ($donors as $donor) {

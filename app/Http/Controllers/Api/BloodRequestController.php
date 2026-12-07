@@ -11,12 +11,11 @@ use Illuminate\Http\Request;
 class BloodRequestController extends Controller
 {
     /**
-     * Get all active emergency requests for all users and donors.
+     * Publicly list active blood requests without leaking requester contact details.
      */
     public function index(Request $request)
     {
-        // Fetch open or matched requests, newest first
-        $requests = BloodRequest::with('requester')
+        $requests = BloodRequest::with('requester:id,name,city')
             ->whereIn('status', ['open', 'matched'])
             ->latest()
             ->get();
@@ -35,16 +34,38 @@ class BloodRequestController extends Controller
         // Queued so the API responds instantly even for large donor pools.
         MatchDonorsJob::dispatch($bloodRequest);
 
-        return response()->json($bloodRequest, 201);
+        return response()->json($bloodRequest->load('requester:id,name,city'), 201);
     }
 
-    public function show(BloodRequest $request_)
+    public function show(Request $request, BloodRequest $request_)
     {
-        return response()->json($request_->load('matchedDonors', 'requester'));
+        $user = $request->user('sanctum');
+
+        $isAuthorizedContactViewer = $user && (
+            $user->role === 'admin'
+            || $user->id === $request_->requester_id
+            || $request_->matchedDonors()->where('users.id', $user->id)->wherePivot('status', 'accepted')->exists()
+        );
+
+        if ($isAuthorizedContactViewer) {
+            return response()->json($request_->load([
+                'requester:id,name,city,phone',
+                'matchedDonors' => fn ($q) => $q->select('users.id', 'users.name', 'users.blood_group', 'users.city', 'users.phone'),
+            ]));
+        }
+
+        return response()->json($request_->load('requester:id,name,city'));
     }
 
     public function update(Request $request, BloodRequest $request_)
     {
+        $user = $request->user();
+        abort_unless(
+            $user->role === 'admin' || $user->id === $request_->requester_id,
+            403,
+            'Only the requester or an administrator can update this request.'
+        );
+
         $request->validate(['status' => ['required', 'in:open,matched,fulfilled,cancelled']]);
         $request_->update(['status' => $request->string('status')]);
 
@@ -52,7 +73,7 @@ class BloodRequestController extends Controller
     }
 
     /**
-     * A donor accepts a matched request.
+     * A donor accepts a matched request. Contact details are revealed only after matching.
      */
     public function accept(Request $request, BloodRequest $bloodRequest)
     {

@@ -3,10 +3,11 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\User;
-use App\Models\BloodRequest;
 use App\Models\AdminActivityLog;
+use App\Models\BloodRequest;
+use App\Models\User;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
 
@@ -21,16 +22,11 @@ class AdminUserController extends Controller
         $totalDonors = User::where('role', 'donor')->count();
         $totalPatients = User::where('role', 'recipient')->count();
 
-        // Check availability column safely
-        $activeDonors = User::where('role', 'donor')->where(function ($q) {
-            if (Schema::hasColumn('users', 'availability')) {
-                $q->where('availability', true);
-            }
-            if (Schema::hasColumn('users', 'is_available')) {
-                $q->orWhere('is_available', true);
-            }
-        })->count();
-        
+        $activeDonors = User::query()
+            ->publiclySearchable()
+            ->eligible()
+            ->count();
+
         $totalRequests = BloodRequest::count();
         $pendingRequests = BloodRequest::whereIn('status', ['pending', 'open'])->count();
         $fulfilledRequests = BloodRequest::where('status', 'fulfilled')->count();
@@ -121,13 +117,13 @@ class AdminUserController extends Controller
             $s = strtolower(trim($request->search));
             $query->where(function ($q) use ($s) {
                 $q->whereRaw('LOWER(name) LIKE ?', ["%{$s}%"])
-                  ->orWhereRaw('LOWER(email) LIKE ?', ["%{$s}%"])
-                  ->orWhere('phone', 'LIKE', "%{$s}%")
-                  ->orWhereRaw('LOWER(address) LIKE ?', ["%{$s}%"]);
+                    ->orWhereRaw('LOWER(email) LIKE ?', ["%{$s}%"])
+                    ->orWhere('phone', 'LIKE', "%{$s}%")
+                    ->orWhereRaw('LOWER(address) LIKE ?', ["%{$s}%"]);
             });
         }
 
-        $perPage = max(1, min((int) $request->input('per_page', 15), 100));
+        $perPage = max(1, min((int) $request->input('per_page', 50), 100));
         $paginated = $query->latest()->paginate($perPage);
 
         return response()->json([
@@ -153,7 +149,27 @@ class AdminUserController extends Controller
             'is_verified' => ['sometimes', 'boolean'],
         ]);
 
+        if (isset($data['status']) && $data['status'] === 'deactivated' && DB::getDriverName() === 'sqlite') {
+            $data['status'] = 'blocked';
+        }
+
         $oldStatus = $user->status;
+        $oldRole = $user->role;
+
+        if (isset($data['role']) && $data['role'] === 'donor' && $oldRole !== 'donor') {
+            // If promoted to donor with missing or uncertain donor profile fields, flag for review
+            $incomplete = empty($user->blood_group) || (empty($user->city) && empty($user->address));
+            if (Schema::hasColumn('users', 'needs_review') && $incomplete) {
+                $data['needs_review'] = true;
+            }
+            if ($incomplete) {
+                $data['availability'] = false;
+                if (Schema::hasColumn('users', 'is_available')) {
+                    $data['is_available'] = false;
+                }
+            }
+        }
+
         $user->update($data);
 
         // Record Audit Log
@@ -179,7 +195,7 @@ class AdminUserController extends Controller
 
         return response()->json([
             'message' => 'User account updated successfully',
-            'data' => $user,
+            'data' => $user->fresh(),
         ]);
     }
 
@@ -248,43 +264,83 @@ class AdminUserController extends Controller
             $query->where('status', $request->status);
         }
 
+        if ($request->boolean('needs_review') && Schema::hasColumn('users', 'needs_review')) {
+            $query->where('needs_review', true);
+        }
+
         if ($request->filled('search')) {
             $s = strtolower(trim($request->search));
             $query->where(function ($q) use ($s) {
                 $q->whereRaw('LOWER(name) LIKE ?', ["%{$s}%"])
-                  ->orWhereRaw('LOWER(email) LIKE ?', ["%{$s}%"])
-                  ->orWhere('phone', 'LIKE', "%{$s}%")
-                  ->orWhereRaw('LOWER(address) LIKE ?', ["%{$s}%"]);
+                    ->orWhereRaw('LOWER(email) LIKE ?', ["%{$s}%"])
+                    ->orWhere('phone', 'LIKE', "%{$s}%")
+                    ->orWhereRaw('LOWER(city) LIKE ?', ["%{$s}%"])
+                    ->orWhereRaw('LOWER(address) LIKE ?', ["%{$s}%"]);
             });
         }
 
-        $perPage = max(1, min((int) $request->input('per_page', 15), 100));
+        $perPage = max(1, min((int) $request->input('per_page', 50), 100));
         $paginated = $query->latest()->paginate($perPage);
+
+        $items = collect($paginated->items())->map(function (User $donor) {
+            $arr = $donor->toArray();
+            $arr['public_visible'] = $donor->isPubliclySearchableNow();
+            $arr['has_availability_conflict'] = Schema::hasColumn('users', 'is_available')
+                && ((bool) $donor->availability !== (bool) $donor->is_available);
+
+            return $arr;
+        })->values()->all();
 
         return response()->json([
             'total' => $paginated->total(),
             'current_page' => $paginated->currentPage(),
             'last_page' => $paginated->lastPage(),
             'per_page' => $paginated->perPage(),
-            'data' => $paginated->items(),
+            'data' => $items,
         ]);
     }
 
     /**
-     * Update Donor Information or Verification Badge
+     * Update Donor Information, Availability Sync, Verification Badge, or Review Flag
      */
     public function updateDonor(Request $request, User $user)
     {
         abort_unless($user->role === 'donor', 400, 'Selected user is not a donor.');
 
+        if ($request->has('blood_group')) {
+            $request->merge(['blood_group' => User::normalizeBloodGroup($request->input('blood_group'))]);
+        }
+
         $data = $request->validate([
             'is_verified' => ['sometimes', 'boolean'],
             'is_available' => ['sometimes', 'boolean'],
+            'availability' => ['sometimes', 'boolean'],
+            'needs_review' => ['sometimes', 'boolean'],
+            'public_consent' => ['sometimes', 'boolean'],
             'status' => ['sometimes', 'in:active,blocked,deactivated'],
             'blood_group' => ['sometimes', 'string', 'in:A+,A-,B+,B-,AB+,AB-,O+,O-'],
             'city' => ['sometimes', 'nullable', 'string', 'max:100'],
             'phone' => ['sometimes', 'nullable', 'string', 'max:50'],
         ]);
+
+        if (isset($data['status']) && $data['status'] === 'deactivated' && DB::getDriverName() === 'sqlite') {
+            $data['status'] = 'blocked';
+        }
+
+        if (array_key_exists('city', $data)) {
+            $data['city'] = User::normalizeCity($data['city']);
+        }
+
+        // Keep legacy availability and is_available synchronized
+        if (array_key_exists('availability', $data) || array_key_exists('is_available', $data)) {
+            $avail = array_key_exists('availability', $data)
+                ? (bool) $data['availability']
+                : (bool) $data['is_available'];
+            $data['availability'] = $avail;
+            if (Schema::hasColumn('users', 'is_available')) {
+                $data['is_available'] = $avail;
+            }
+        }
 
         $user->update($data);
 
@@ -294,6 +350,16 @@ class AdminUserController extends Controller
                 'admin_name' => $request->user()?->name ?? 'System Admin',
                 'action' => 'TOGGLE_DONOR_VERIFICATION',
                 'description' => "Donor #{$user->id} ({$user->name}) verification status updated to " . ($user->is_verified ? 'Verified' : 'Unverified'),
+                'ip_address' => $request->ip(),
+            ]);
+        }
+
+        if (array_key_exists('needs_review', $data) && ! $data['needs_review']) {
+            AdminActivityLog::create([
+                'admin_id' => $request->user()?->id,
+                'admin_name' => $request->user()?->name ?? 'System Admin',
+                'action' => 'APPROVE_DONOR_REVIEW',
+                'description' => "Donor #{$user->id} ({$user->name}) review completed",
                 'ip_address' => $request->ip(),
             ]);
         }
@@ -344,7 +410,7 @@ class AdminUserController extends Controller
             });
         }
 
-        $perPage = max(1, min((int) $request->input('per_page', 15), 100));
+        $perPage = max(1, min((int) $request->input('per_page', 50), 100));
         $paginated = $query->latest()->paginate($perPage);
 
         return response()->json([
@@ -362,7 +428,7 @@ class AdminUserController extends Controller
     public function updateRequest(Request $request, $id)
     {
         $bloodReq = BloodRequest::findOrFail($id);
-        
+
         $request->validate([
             'status' => 'required|in:open,pending,in_progress,matched,fulfilled,cancelled',
         ]);
@@ -391,6 +457,7 @@ class AdminUserController extends Controller
     public function getLogs()
     {
         $logs = AdminActivityLog::latest()->take(50)->get();
+
         return response()->json([
             'total' => $logs->count(),
             'data' => $logs,
@@ -446,4 +513,3 @@ class AdminUserController extends Controller
         return response()->json(['message' => 'Admin password changed successfully!']);
     }
 }
-

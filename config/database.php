@@ -59,10 +59,30 @@ return [
             'prefix_indexes' => true,
             'strict' => true,
             'engine' => null,
-        'options' => extension_loaded('pdo_mysql') ? [
-                Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA', '/etc/ssl/certs/aiven/ca.pem'),
-                1014 => false, // 1014 = MYSQL_ATTR_SSL_VERIFY_SERVER_CERT integer value
-            ] : [],
+        'options' => extension_loaded('pdo_mysql') ? (static function () {
+                $caPath = env('MYSQL_ATTR_SSL_CA');
+                if (! $caPath) {
+                    foreach (['/etc/ssl/certs/ca-certificates.crt', '/etc/ssl/certs/aiven/ca.pem'] as $candidate) {
+                        if (file_exists($candidate)) {
+                            $caPath = $candidate;
+                            break;
+                        }
+                    }
+                }
+
+                $options = [];
+                if ($caPath) {
+                    $options[Mysql::ATTR_SSL_CA] = $caPath;
+                }
+
+                if (env('MYSQL_ATTR_SSL_VERIFY_SERVER_CERT') !== null) {
+                    $options[1014] = filter_var(env('MYSQL_ATTR_SSL_VERIFY_SERVER_CERT'), FILTER_VALIDATE_BOOLEAN);
+                } elseif ($caPath && str_contains($caPath, 'aiven')) {
+                    $options[1014] = false; // 1014 = MYSQL_ATTR_SSL_VERIFY_SERVER_CERT
+                }
+
+                return $options;
+            })() : [],
         ],
 
         'mariadb' => [

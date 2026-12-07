@@ -30,6 +30,10 @@ class BloodRequestTest extends TestCase
         $response->assertStatus(200)
             ->assertJsonCount(1)
             ->assertJsonFragment(['hospital' => 'City Hospital', 'blood_group' => 'A+']);
+
+        $first = $response->json(0);
+        $this->assertArrayNotHasKey('email', $first['requester']);
+        $this->assertArrayNotHasKey('phone', $first['requester']);
     }
 
     public function test_authenticated_user_can_create_blood_request(): void

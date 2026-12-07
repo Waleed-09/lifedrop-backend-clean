@@ -1,5 +1,5 @@
 <?php
-use Illuminate\Support\Facades\DB;
+
 use App\Http\Controllers\Api\AdminUserController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BloodRequestController;
@@ -7,6 +7,7 @@ use App\Http\Controllers\Api\DonationController;
 use App\Http\Controllers\Api\DonorController;
 use App\Http\Controllers\Api\InventoryController;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function () {
@@ -15,19 +16,18 @@ Route::prefix('v1')->group(function () {
     Route::post('/auth/signup', [AuthController::class, 'signup']);
     Route::post('/auth/login', [AuthController::class, 'login']);
 
-    // Publicly view blood requests & search donors so anyone can see emergency needs
+    // Publicly view blood requests & search eligible donors (privacy-filtered projection)
     Route::get('/requests', [BloodRequestController::class, 'index']);
     Route::get('/requests/{request_}', [BloodRequestController::class, 'show']);
     Route::get('/donors/locations', [DonorController::class, 'locations']);
     Route::get('/donors', [DonorController::class, 'index']);
     Route::get('/donors/search', [DonorController::class, 'index']);
     Route::get('/donors/nearby', [DonorController::class, 'nearby']);
-    Route::post('/donors/{id}/mark-donated', [DonorController::class, 'markDonated']);
 
     // Public Live Platform Statistics
     Route::get('/stats', function () {
         $totalUsers = \App\Models\User::count();
-        $activeDonors = \App\Models\User::where('role', 'donor')->count();
+        $activeDonors = \App\Models\User::query()->publiclySearchable()->eligible()->count();
         $partnerHospitals = \App\Models\User::where('role', 'bloodbank')->count();
         $totalRequests = \App\Models\BloodRequest::count();
         $fulfilledRequests = \App\Models\BloodRequest::where('status', 'fulfilled')->count();
@@ -35,7 +35,7 @@ Route::prefix('v1')->group(function () {
 
         return response()->json([
             'total_users' => $totalUsers,
-            'active_donors' => $activeDonors > 0 ? $activeDonors : $totalUsers,
+            'active_donors' => $activeDonors,
             'partner_hospitals' => $partnerHospitals,
             'total_requests' => $totalRequests,
             'fulfilled_requests' => $fulfilledRequests,
@@ -74,6 +74,11 @@ Route::prefix('v1')->group(function () {
         Route::get('/donations', [DonationController::class, 'index']);
         Route::post('/donations', [DonationController::class, 'store']);
 
+        // ---- admin or blood bank actions ----
+        Route::middleware('role:admin,bloodbank')->group(function () {
+            Route::post('/donors/{id}/mark-donated', [DonorController::class, 'markDonated']);
+        });
+
         // ---- blood bank only ----
         Route::middleware('role:bloodbank')->group(function () {
             Route::get('/bloodbanks/{bank}/inventory', [InventoryController::class, 'index']);
@@ -99,27 +104,9 @@ Route::prefix('v1')->group(function () {
         });
     });
 });
-Route::get('/setup-admin-secret-xyz', function () {
-    $user = \App\Models\User::updateOrCreate(
-        ['email' => 'admin@lifedrop.com'],
-        [
-            'name' => 'Admin Waleed',
-            'password' => bcrypt('Admin@12345'),
-            'role' => 'admin',
-        ]
-    );
-    return response()->json(['message' => 'Admin created successfully', 'user' => $user]);
-});
+
 Route::get('/health', function () {
     DB::connection()->getPdo();
-    return response()->json(['status' => 'alive', 'database' => 'connected'], 200);
-});
-use Illuminate\Support\Facades\Artisan;
 
-Route::get('/run-migration-secret', function () {
-    Artisan::call('migrate --force');
-    return response()->json([
-        'message' => 'Migrations executed successfully!',
-        'output' => Artisan::output()
-    ]);
+    return response()->json(['status' => 'alive', 'database' => 'connected'], 200);
 });
